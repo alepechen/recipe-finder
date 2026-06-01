@@ -1,0 +1,15 @@
+Your task is to design and build a functional proof-of-concept AI agent that helps a user plan their meals for a few days based on a dietary goal. The agent must demonstrate planning, tool use, and memory.
+
+**Core Agent Behavior:**
+
+1. The agent should start by asking the user for a **dietary goal** (e.g., "low-carb," "vegetarian," "high-protein") and the **number of days** for the meal plan.
+2. Based on the input, the agent must **plan** its steps, then **use tools** to execute that plan.
+3. The agent must interact with a set of tools you create (exposed via an MCP server) to find suitable recipes and add their ingredients to a shopping list.
+4. The agent must present the final meal plan and the complete shopping list to the user.
+5. The agent must maintain **conversational memory** to handle at least one follow-up request, such as "Actually, can you replace the Day 2 recipe with something else?"
+This is not just about writing a script. We want to see how you build a robust, extensible system. You might need to simplify some parts and we want to see where you have chosen to do so.
+
+- **Working AI Agent:** You must use a modern agentic framework (e.g., LangGraph or build your own) to implement the core logic. The agent's ability to reason, plan, and delegate tasks to tools is critical.
+- **MCP Server for Tooling:** You must create and run a simple MCP server that exposes at least two custom tools to your agent. This demonstrates your ability to build structured, interoperable AI systems. Example:
+    - **Tool 1: recipe_finder**: A tool that can search the provided recipe dataset based on criteria (e.g., keywords, dietary tags).
+    - **Tool 2: shopping_list_manager**: A tool that can create a shopping list, add ingredients to it, and retrieve the final list.
