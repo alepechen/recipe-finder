@@ -64,11 +64,15 @@ def dietary_guidelines() -> str:
         "ingredients. Optionally exclude recipes containing exclude_keywords."
     ),
 )
-def recipe_finder(keywords, exclude_keywords=None, limit=1):
+def recipe_finder(keywords, exclude_keywords=None, used_ids=None, limit=1):
     exclude_keywords = exclude_keywords or []   # ← guard None before iterating
     results = [] 
+    used_ids = used_ids or set()
     log.debug("recipe_finder called | keywords=%s | exclude=%s", keywords, exclude_keywords)                               # ← initialise before the loop
     for _, row in recipes_df.iterrows():
+        recipe_id = int(row["id"])
+        if recipe_id in used_ids:  # skip duplicates
+            continue
         text = f"{row['name']} {row['ingredients']}".lower()
         if any(e.lower() in text for e in exclude_keywords):
             continue

@@ -60,22 +60,51 @@ class MCPSession:
         self._loop.run_until_complete(self._stdio_cm.__aexit__(None, None, None))
         self._loop.close()
 
-    def _parse(self, text_blocks) -> Any:
-        raw = "".join(getattr(b, "text", "") for b in text_blocks).strip()
-        if not raw:
-            return None
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return raw
+    def _parse(self, content) -> list[dict]:
+    
+        if content is None:
+            return []
+
+        # Already a list of dicts? Return as-is
+        if isinstance(content, list):
+            return [r for r in content if isinstance(r, dict)]
+
+        # Already a dict? Wrap in list
+        if isinstance(content, dict):
+            return [content]
+
+        # If string, try JSON parse
+        if isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, list):
+                    return [r for r in parsed if isinstance(r, dict)]
+                if isinstance(parsed, dict):
+                    return [parsed]
+            except json.JSONDecodeError:
+                return []
+
+        # Unknown type → empty list
+        return []
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         result = self._loop.run_until_complete(self._session.call_tool(name, arguments=arguments))
-        return None if getattr(result, "isError", False) else self._parse(result.content or [])
+        if getattr(result, "isError", False):
+            return []
+
+        return [
+        json.loads(block.text)
+        for block in result.content
+        if getattr(block, "text", None)
+        ]
 
     def read_resource(self, uri: str) -> Any:
         result = self._loop.run_until_complete(self._session.read_resource(uri))
-        return self._parse(result.contents or [])
+        if getattr(result, "isError", False):
+            return []
+
+        return json.loads(result.contents[0].text)
+        
 
 
 @contextmanager
@@ -89,11 +118,19 @@ def mcp_session():
             _active_mcp = None
 
 
-def mcp_call(name: str, arguments: dict[str, Any] | None = None) -> Any:
+def mcp_call(name: str, arguments: dict[str, Any] | None = None) -> list[dict]:
+    """
+    High-level wrapper for MCP calls: always returns a list of dicts.
+    """
     if _active_mcp is None:
         raise RuntimeError("MCP session not active; wrap invoke in mcp_session()")
-    return _active_mcp.call_tool(name, arguments or {})
-
+    
+    result = _active_mcp.call_tool(name, arguments or {})
+    
+    # Ensure final normalization: must be list of dicts
+    if not isinstance(result, list):
+        return []
+    return [r for r in result if isinstance(r, dict)]
 
 def mcp_read_resource(uri: str) -> Any:
     if _active_mcp is None:
@@ -107,10 +144,11 @@ class DietPlanState(TypedDict, total=False):
     user_query: str
     dietary_goal: str
     num_days: int
-   
+    meal_slots: list[dict]
+
     conversation_history: list[dict[str, str]]
     turn_count: int
-
+    
     needs_clarification: bool
     clarification_question: str
 
@@ -146,6 +184,19 @@ def _history_text(history: list[dict[str, str]], limit: int = 6) -> str:
 
 
 # ── Nodes ─────────────────────────────────────────────────────────────────────
+_REPLACE_RE = re.compile(
+    r"replace\s+(breakfast|lunch|dinner)\s+day\s+(\d+)|"
+    r"replace\s+day\s+(\d+)\s+(breakfast|lunch|dinner)",
+    re.IGNORECASE,
+)
+ 
+def _parse_replacement(query: str) -> tuple[int, str] | None:
+    m = _REPLACE_RE.search(query)
+    if not m:
+        return None
+    meal = (m.group(1) or m.group(4)).lower()
+    day  = int(m.group(2) or m.group(3))
+    return day, meal
 
 def extract_user_info(state: DietPlanState) -> dict:
     client = _groq_client()
@@ -161,16 +212,7 @@ Return JSON only:
 {{
   "dietary_goal": "dietary goal string or null",
   "num_days": integer or null,
-  "is_follow_up": true or false,
-  "replace_day": integer or null,
-  "replace_meal": "breakfast|lunch|dinner or null"
 }}
-
-Rules:
-- is_follow_up is true if the user wants to change an existing plan (e.g. replace a meal).
-- For follow-ups, keep dietary_goal and num_days from context if not restated.
-- replace_day when user wants to change a day; replace_meal only if they name a meal.
-- If they say "replace day 2" without a meal, set replace_day and leave replace_meal null.
 
 Current user request:
 {state["user_query"]}
@@ -186,28 +228,35 @@ Current user request:
   
     num_days = data.get("num_days") or 0
     num_days = int(num_days)
-    
-    is_follow_up = bool(data.get("is_follow_up"))
-    replace_day = data.get("replace_day")
-    replace_meal = data.get("replace_meal")
-    if replace_meal in (None, "null", ""):
-        replace_meal = None
-    else:
-        replace_meal = str(replace_meal).lower()
-
     new_history = list(history)
     new_history.append({"role": "user", "content": state["user_query"]})
-    log.debug("← extract_user_info | goal=%r days=%s follow_up=%s", dietary_goal, num_days, is_follow_up)
+    log.debug("← extract_user_info | goal=%r days=%s follow_up=%s", dietary_goal, num_days)
     return {
         "dietary_goal": dietary_goal,
         "num_days": num_days,
-        "is_follow_up": is_follow_up,
-        "replace_day": int(replace_day) if replace_day not in (None, "null", "") else None,
+        "is_follow_up": False,
+        "replace_day": None,
+        "replace_meal": None,
+        "conversation_history": new_history,
+        "turn_count": state.get("turn_count", 0) + 1,
+    }
+def extract_follow_up(state: DietPlanState) -> dict:
+    """Follow-up requests — regex only, no LLM, preserves goal/days from state."""
+    history = state.get("conversation_history") or []
+    new_history = list(history)
+    new_history.append({"role": "user", "content": state["user_query"]})
+    replace_day, replace_meal = _parse_replacement(state["user_query"])
+    log.debug("← extract_follow_up | goal=%r days=%s day=%s meal=%s",
+              state.get("dietary_goal"), state.get("num_days"), replace_day, replace_meal)
+    return {
+        "dietary_goal": state.get("dietary_goal", ""),
+        "num_days": state.get("num_days", 0),
+        "is_follow_up": True,
+        "replace_day": replace_day,
         "replace_meal": replace_meal,
         "conversation_history": new_history,
         "turn_count": state.get("turn_count", 0) + 1,
     }
-
 KNOWN_GOALS = {"keto", "vegan", "vegetarian", "low-carb", "high-protein", "mediterranean"}
 def check_clarity(state: DietPlanState) -> dict:
     log.debug("→ check_clarity | goal=%r days=%s", state.get("dietary_goal"), state.get("num_days"))
@@ -273,12 +322,19 @@ def plan_searches(state: DietPlanState) -> dict:
     guidelines: dict = pull_ingredients(goal)
     seek_hint: str = guidelines.get("seek", "")
     avoid_hint: str = guidelines.get("avoid", "")
-    log.debug("→ plan_searches | goal=%r days=%s", state.get("dietary_goal"), state.get("num_days"))
+    MEALS = ["breakfast", "lunch", "dinner"]
+    meal_slots = [
+        {"day": d, "meal": m}
+        for d in range(1, num_days + 1)
+        for m in MEALS
+    ]
+ 
+    log.debug("→ plan_searches | goal=%r days=%s slots=%d", goal, num_days, len(meal_slots))
     prompt = f"""
 You are selecting search keywords for a recipe database.
 Dietary goal: {goal}
-Days: {num_days}, meals per day: 3
-Meal slots to fill (in order): "breakfast", "lunch", "dinner"
+Fill keywords for these exact slots — do not add or remove any:
+{json.dumps(meal_slots, indent=2)}
 Ingredients typical for this diet (USE these as keywords):
   seek  → {seek_hint}
 
@@ -286,19 +342,21 @@ Ingredients to avoid for this diet (USE these as exclude_keywords):
   avoid → {avoid_hint}
 
 Rules:
-- Pick 1–3 keywords from the SEEK list above per query
+- Pick 2-3 keywords from the SEEK list above per query
 - Put relevant items from the AVOID list into exclude_keywords
-- Use different seek keywords across meals so each day varies
+- Use different seek keywords across slots so meals vary
 - ONLY use single ingredient words — never abstract words like "healthy", "protein", "breakfast"
+- Each day MUST contain exactly 3 meals: breakfast, lunch, dinner
+- You MUST NOT skip any day or meal slot
 
-Return JSON:
+Return JSON with exactly {len(meal_slots)} entries, one per slot above:
 {{
   "queries": [
     {{
       "day": 1,
       "meal_slot": "breakfast",
-      "keywords": ["egg"]
-        "exclude_keywords": {json.dumps(avoid_hint.split(", ")[:4])}
+      "keywords": ["egg", "butter"],
+      "exclude_keywords": {json.dumps(avoid_hint.split(", ")[:4])}
     }}
   ]
 }}
@@ -306,6 +364,8 @@ Return JSON:
     plan = _llm_meal_search_plan(prompt)
     log.debug("← plan_searches | queries=%d", len(plan.get("queries", [])))
     return {
+        "meal_slots": meal_slots,
+        "meal_plan": [],
         "search_plan": plan,
         "step_count": len(plan.get("queries", [])),
     }
@@ -315,8 +375,8 @@ def plan_replacement(state: DietPlanState) -> dict:
     replace_day = state["replace_day"]
     replace_meal = state["replace_meal"]
     guidelines: dict = pull_ingredients(goal)
-    seek_hint = ", ".join(guidelines.get("seek", [])) 
-    avoid_hint = ", ".join(guidelines.get("avoid", []))
+    seek_hint = guidelines.get("seek", "")
+    avoid_hint = guidelines.get("avoid", "")
     current_recipe = next(
         (
             m["recipe_name"]
@@ -347,9 +407,8 @@ Ingredients to avoid for this diet (USE these as exclude_keywords):
   avoid → {avoid_hint}
 
 Rules:
-- Pick 1–3 keywords from the SEEK list above per query
+- Pick 1-3 keywords from the SEEK list above per query
 - Put relevant items from the AVOID list into exclude_keywords
-- Use different seek keywords across meals so each day varies
 - ONLY use single ingredient words — never abstract words
 
 Return ONLY JSON:
@@ -367,6 +426,7 @@ Return ONLY JSON:
 """
     plan = _llm_meal_search_plan(prompt)
     return {
+        "meal_slots": [{"day": replace_day, "meal": replace_meal}],
         "search_plan": plan,
         "step_count": len(plan.get("queries", [])),
     }
@@ -391,44 +451,51 @@ def _search_queries(state: DietPlanState) -> list[dict]:
 def _find_recipes_via_mcp(
     keywords: list[str],
     exclude_keywords: list[str] | None = None,
+    used_ids: set[int] | None = None,
     limit: int = 1,
 ) -> list[dict]:
+    used_ids_list = list(used_ids or [])
     result = mcp_call(
         "recipe_finder",
         {
             "keywords": keywords,
             "exclude_keywords": exclude_keywords or [],
+            "used_ids": used_ids_list,
             "limit": limit,
         },
     )
     log.debug("_find_recipes_via_mcp | raw type=%s value=%s", type(result).__name__, result)
-    if isinstance(result, list):
-        return result
-    if isinstance(result, dict):
-        return [result]
-    return []
+    
+    return result
 
 
 def execute_searches(state: DietPlanState) -> dict:
     meal_plan = list(state.get("meal_plan") or [])
+    meal_slots = state.get("meal_slots") or []
+    queries = _search_queries(state)
     log.debug("→ execute_searches | %d queries", len(_search_queries(state)))
-    for item in _search_queries(state):
-        day = int(item.get("day", 1))
-        meal = str(
-            item.get("meal_slot") or item.get("meal", "dinner")
-        ).lower()
-        keywords = _normalize_keywords(item.get("keywords"))
-        exclude = _normalize_keywords(item.get("exclude_keywords"))
+    
+    used_ids: set[int] = {entry["recipe_id"] for entry in meal_plan}
+    for slot, query in zip(meal_slots, queries):
+        day = slot["day"]
+        meal = slot["meal"]
+        keywords = _normalize_keywords(query.get("keywords") or [])
+        exclude = _normalize_keywords(query.get("exclude_keywords") or [])
+ 
         recipes = _find_recipes_via_mcp(
             keywords=keywords,
             exclude_keywords=exclude,
+            used_ids=used_ids,
             limit=1,
         )
-        
+ 
         if not recipes:
+            log.debug("  day=%s meal=%s keywords=%s → NO MATCH", day, meal, keywords)
             continue   
         recipe = recipes[0]
         log.debug("  day=%s meal=%s keywords=%s → %s", day, meal, keywords, recipe.get("name") if recipes else "NO MATCH")
+        used_ids.add(recipe.get("id", ""))
+        meal_plan = [e for e in meal_plan if not (e["day"] == day and e["meal"] == meal)]
         meal_plan.append(
             {
                 "day": day,
@@ -453,17 +520,21 @@ def update_shopping_list(state: DietPlanState) -> dict:
             mcp_call("shopping_list_add", {"ingredients": ingredients})
 
     result = mcp_call("shopping_list_get", {})
-    items = []
-    if isinstance(result, dict):
-        items = result.get("items") or []
-    log.debug("← update_shopping_list | %d items", len(items))
+    items = (
+        result[0].get("items", [])
+        if result and isinstance(result[0], dict)
+        else []
+)   
     return {"shopping_list": items}
 
 
 def format_response(state: DietPlanState) -> dict:
-
+    MEAL_ORDER = {"breakfast": 0, "lunch": 1, "dinner": 2}
     lines: list[str] = []
-    meal_plan = state.get("meal_plan") or []
+    meal_plan = sorted(
+        state.get("meal_plan") or [],
+        key=lambda e: (e.get("day", 0), MEAL_ORDER.get(e.get("meal", ""), 99)),
+    )
 
     if meal_plan:
         lines.append("## Meal Plan\n")
@@ -496,13 +567,19 @@ def format_response(state: DietPlanState) -> dict:
 
 # ── Routing ───────────────────────────────────────────────────────────────────
 
+def route_after_extract(
+    state: DietPlanState,
+) -> Literal["extract_follow_up", "check_clarity"]:
+    if _parse_replacement(state.get("user_query", "")):
+        return "extract_follow_up"
+    return "check_clarity"
+ 
+ 
 def route_after_clarity(
     state: DietPlanState,
-) -> Literal["return_clarification", "plan_replacement", "plan_searches"]:
+) -> Literal["return_clarification", "plan_searches"]:
     if state.get("needs_clarification"):
         return "return_clarification"
-    if state.get("is_follow_up") and state.get("replace_day"):
-        return "plan_replacement"
     return "plan_searches"
 
 
@@ -511,6 +588,7 @@ def route_after_clarity(
 def build_graph():
     builder = StateGraph(DietPlanState)
     builder.add_node("extract_user_info", extract_user_info)
+    builder.add_node("extract_follow_up", extract_follow_up)
     builder.add_node("check_clarity", check_clarity)
     builder.add_node("return_clarification", return_clarification)
     builder.add_node("plan_searches", plan_searches)
@@ -518,9 +596,10 @@ def build_graph():
     builder.add_node("execute_searches", execute_searches)
     builder.add_node("update_shopping_list", update_shopping_list)
     builder.add_node("format_response", format_response)
-
+ 
     builder.add_edge(START, "extract_user_info")
-    builder.add_edge("extract_user_info", "check_clarity")
+    builder.add_conditional_edges("extract_user_info", route_after_extract)
+    builder.add_edge("extract_follow_up", "plan_replacement")
     builder.add_conditional_edges("check_clarity", route_after_clarity)
     builder.add_edge("return_clarification", END)
     builder.add_edge("plan_searches", "execute_searches")
